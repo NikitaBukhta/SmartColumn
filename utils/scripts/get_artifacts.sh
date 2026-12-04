@@ -7,9 +7,14 @@ set -euo pipefail
 
 readonly SCRIPTS_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-readonly BOARDS=(rpi4-64)
-readonly EMULATORS=(qemu-rpi4-64)
-readonly ALL_MACHINES=("${BOARDS[@]}" "${EMULATORS[@]}")
+# The short names of the "machine" options in BB_CONFIG, as prepare_env.sh
+# takes them; the qemu* ones are emulators (as in run_qemu.sh).
+mapfile -t ALL_MACHINES < <(python3 -c 'import json, sys
+for c in json.load(open(sys.argv[1]))["bitbake-setup"]["configurations"]:
+    for o in c["oe-fragments-one-of"]["machine"]["options"]:
+        print(o["name"].rsplit("/", 1)[-1])' "${BB_CONFIG}" | awk '!seen[$0]++')
+[ "${#ALL_MACHINES[@]}" -gt 0 ] || { echo "ERROR: no machines in ${BB_CONFIG}" >&2; exit 1; }
+readonly ALL_MACHINES
 
 function log() {
     echo "==> $*"
@@ -28,9 +33,9 @@ Copies the ${BB_TARGET} images to ${ARTIFACTS_DIR}/<machine>
 and packs them there into image-<machine>-<version>.tar.gz.
 
     -m, --machine MACHINE  ${ALL_MACHINES[*]}
-                           (repeatable, default: all of them)
+                           (repeatable, default: every one that is built)
     --with-sdk             also build the SDK into ${SDK_DIR}
-                           (default: for ${BOARDS[*]}, otherwise for each -m)
+                           (default: for the boards, otherwise for each -m)
     -h, --help             show this help
 EOF
 }
@@ -42,11 +47,15 @@ function contains() {
 }
 
 function is_emulator() {
-    contains "$1" "${EMULATORS[@]}"
+    [[ "$1" == qemu* ]]
 }
 
 function setup_dir() {
     echo "${REPO_ROOT}/${BB_TOP_DIR_NAME}/smartcolumn-$1"
+}
+
+function is_built() {
+    [ -d "$(setup_dir "$1")/build/tmp/deploy/images" ]
 }
 
 # The machine option is not always the Yocto MACHINE (rpi4-64 builds
@@ -64,12 +73,34 @@ function deploy_dir() {
     echo "${dirs[0]}"
 }
 
+# The kernel and the rootfs type runqemu boots, from the image's qemuboot.conf
+# (Image on arm64, bzImage on x86-64). The kernel may be left unexpanded as
+# ${@bb.utils.contains(..., "bundled", "plain", d)}: the last string is the
+# kernel without an initramfs bundled in.
+function qemuboot_files() {
+    python3 -c 'import configparser, re, sys
+conf = configparser.ConfigParser(interpolation=None)
+conf.read(sys.argv[1])
+c = conf["config_bsp"]
+kernel = c.get("qb_default_kernel", "").strip()
+if kernel.startswith("${@"):
+    kernel = (re.findall(r"\"([^\"]*)\"", kernel) or [""])[-1]
+fstype = (c.get("qb_default_fstype", "").split() or [""])[0]
+if not kernel or not fstype or "$" in kernel:
+    sys.exit("cannot read the kernel and rootfs type from " + sys.argv[1])
+print(kernel)
+print(fstype)' "$1"
+}
+
 # Stable names, which deploy keeps as symlinks to the timestamped files.
 function image_files() {
-    local machine="$1" rootfs="$2"
+    local machine="$1" deploy="$2" rootfs="$3"
+    local boot
 
     if is_emulator "${machine}"; then
-        printf '%s\n' "${rootfs}.qemuboot.conf" "${rootfs}.ext4.zst" Image
+        boot="$(qemuboot_files "${deploy}/${rootfs}.qemuboot.conf")" || exit 1
+        # kernel, then rootfs type
+        printf '%s\n' "${rootfs}.qemuboot.conf" "${rootfs}.$(sed -n 2p <<<"${boot}")" "$(sed -n 1p <<<"${boot}")"
     else
         printf '%s\n' "${rootfs}.wic.bz2" "${rootfs}.wic.bmap"
     fi
@@ -113,13 +144,15 @@ function pack() {
 
 function collect() {
     local machine="$1"
-    local deploy rootfs version files=()
+    local deploy rootfs version files_list files=()
     local dest="${ARTIFACTS_DIR}/${machine}"
 
     deploy="$(deploy_dir "${machine}")"
     rootfs="${BB_TARGET}-$(basename -- "${deploy}").rootfs"
     version="$(distro_version "${deploy}/${rootfs}.testdata.json")"
-    mapfile -t files < <(image_files "${machine}" "${rootfs}")
+    # Not 'mapfile < <(...)': that would not stop on a failed image_files.
+    files_list="$(image_files "${machine}" "${deploy}" "${rootfs}")"
+    mapfile -t files <<<"${files_list}"
 
     log "${machine}: ${deploy}"
     copy_images "${deploy}" "${dest}" "${files[@]}"
@@ -159,9 +192,17 @@ function main() {
     done
 
     if [ "${#machines[@]}" -eq 0 ]; then
-        machines=("${ALL_MACHINES[@]}")
-        # The board's SDK covers QEMU too, so by default only boards get one.
-        sdk_machines=("${BOARDS[@]}")
+        for machine in "${ALL_MACHINES[@]}"; do
+            if is_built "${machine}"; then
+                machines+=("${machine}")
+                # A board's SDK covers its QEMU too, so by default only boards get one.
+                is_emulator "${machine}" || sdk_machines+=("${machine}")
+            else
+                log "${machine}: not built, skipped (./utils/scripts/prepare_env.sh -m ${machine})"
+            fi
+        done
+        [ "${#machines[@]}" -gt 0 ] ||
+            die "nothing is built, build a machine with: ./utils/scripts/prepare_env.sh -m MACHINE"
     else
         sdk_machines=("${machines[@]}")
     fi
