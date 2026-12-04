@@ -5,22 +5,22 @@
     "sources": {
         "bitbake": {
             "git-remote": {
-                "branch": "2.18",
-                "rev": "6e260eb6ab1631607ea414d9ff8ede1155faa5d9",
+                "branch": "2.20",
+                "rev": "7f7ae8cd58993a389adbd130b07ea5de8415d2f9",
                 "uri": "https://git.openembedded.org/bitbake"
             }
         },
         "meta-yocto": {
             "git-remote": {
                 "branch": "wrynose",
-                "rev": "7c25b11156553145fa6b241a2d4f65d94438f804",
+                "rev": "e941c69844c28fc40c4f149251f7281207525abe",
                 "uri": "https://git.yoctoproject.org/meta-yocto"
             }
         },
         "openembedded-core": {
             "git-remote": {
                 "branch": "wrynose",
-                "rev": "636e5d3b12d54951c13d57346648bc29a0e6b24e",
+                "rev": "1dc4b90903b014a610c753ce0cc65b343a17796b",
                 "uri": "https://git.openembedded.org/openembedded-core"
             }
         },
@@ -28,21 +28,21 @@
             "git-remote": {
                 "uri": "https://git.yoctoproject.org/meta-raspberrypi",
                 "branch": "wrynose",
-                "rev": "919588393f41b48cb6c5d832aa35e58a19b6762d"
+                "rev": "39feb5cd54a513e7864fe4e096bbdb4073e78b05"
             }
         },
         "meta-openembedded": {
             "git-remote": {
                 "uri": "https://git.openembedded.org/meta-openembedded",
                 "branch": "wrynose",
-                "rev": "f28a144aa0a0ae05ca2ee91e1aef6aa05f6a12db"
+                "rev": "e720cf76b3437f106682805e21e9dfcd0558d6ea"
             }
         },
         "meta-smart-column": {
             "git-remote": {
                 "uri": "https://github.com/NikitaBukhta/meta-smart-column.git",
                 "branch": "master",
-                "rev": "02efde2446239390486eccc945ed70c513c7d7c6"
+                "rev": "6d709c498fc2246cf1005ac4afa074f0adbb9ac9"
             }
         }
     },
@@ -70,7 +70,8 @@
                         "description": "Target machine",
                         "options": [
                             {"name": "meta-smart-column/rpi4-64", "description": "Raspberry Pi 4, 64-bit"},
-                            {"name": "machine/qemu-rpi4-64", "description": "QEMU arm64 with Raspberry Pi 4 CPU tuning"}
+                            {"name": "machine/qemu-rpi4-64", "description": "QEMU arm64 with Raspberry Pi 4 CPU tuning"},
+                            {"name": "machine/qemu-x86-64", "description": "QEMU x86-64 with sound through the host's pipewire"}
                         ]
                     }
                 },

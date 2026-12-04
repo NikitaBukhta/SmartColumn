@@ -1,14 +1,9 @@
 #!/bin/bash
 
 set -euo pipefail
-BB_MACHINE="${BB_MACHINE:-qemu-rpi4-64}"
 
-# shellcheck source=../../build-config/build.env
-. "$(dirname -- "${BASH_SOURCE[0]}")/../../build-config/build.env"
-
-readonly SETUP_DIR="${REPO_ROOT}/${BB_TOP_DIR_NAME}/${BB_SETUP_DIR}"
-readonly BUILD_CONF="${SETUP_DIR}/build/tmp/deploy/images/${BB_MACHINE}/${BB_TARGET}-${BB_MACHINE}.rootfs.qemuboot.conf"
-readonly ARTIFACTS_CONF="${ARTIFACTS_DIR}/${BB_MACHINE}/${BB_TARGET}-${BB_MACHINE}.rootfs.qemuboot.conf"
+readonly CONFIG_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../build-config" && pwd)"
+readonly DEFAULT_MACHINE=qemu-rpi4-64
 readonly WSLG_PULSE=/mnt/wslg/PulseServer
 readonly WSLG_BRIDGE_CONF="${XDG_CONFIG_HOME:-${HOME}/.config}/pipewire/pipewire.conf.d/50-wslg-tunnel.conf"
 readonly WSLG_SINK_FIFO="${XDG_RUNTIME_DIR:-/run/user/${UID}}/smartcolumn-wslg-sink.fifo"
@@ -29,19 +24,84 @@ function die() {
 
 function usage() {
     cat <<EOF
-Usage: $(basename -- "$0") [--from auto|build|artifacts] [--no-audio] [RUNQEMU_ARG]...
+Usage: $(basename -- "$0") [-m MACHINE] [--from auto|build|artifacts] [--no-audio] [--no-kvm] [RUNQEMU_ARG]...
 
-Boots ${BB_TARGET} for ${BB_MACHINE} in QEMU.
+Boots ${BB_TARGET} for MACHINE in QEMU.
 
-    --from build      the image of the build: ${BUILD_CONF}
-    --from artifacts  the image in ${ARTIFACTS_DIR}/${BB_MACHINE},
+    -m, --machine M   ${DEFAULT_MACHINE} (default), or another QEMU machine of
+                      ${BB_CONFIG}:
+                      $(qemu_machines | tr '\n' ' ')
+    --from build      the image of the build:
+                      ${REPO_ROOT}/${BB_TOP_DIR_NAME}/smartcolumn-MACHINE/build/tmp/deploy/images/MACHINE
+    --from artifacts  the image in ${ARTIFACTS_DIR}/MACHINE,
                       made by get_artifacts.sh or install_artifacts.sh
     --from auto       build if it has the image, artifacts otherwise (default)
     --no-audio        no sound card in the guest, for hosts without pipewire;
                       by default it plays through the host's pipewire, which
                       under WSL is started and bridged to WSLg
+    --no-kvm          emulate an x86 guest even when /dev/kvm could run it
     -h, --help        show this help
 EOF
+}
+
+# The short names of the QEMU "machine" options in BB_CONFIG.
+function qemu_machines() {
+    python3 -c 'import json, sys
+for c in json.load(open(sys.argv[1]))["bitbake-setup"]["configurations"]:
+    for o in c["oe-fragments-one-of"]["machine"]["options"]:
+        print(o["name"].rsplit("/", 1)[-1])' "${BB_CONFIG}" | grep '^qemu' | sort -u
+}
+
+# The environment wins over the machine file, which wins over build.env:
+# each file only fills in what is still unset.
+function load_config() {
+    local file
+    for file in "machines/${BB_MACHINE}.env" build.env; do
+        if [ -f "${CONFIG_DIR}/${file}" ]; then
+            # shellcheck source=/dev/null
+            . "${CONFIG_DIR}/${file}"
+        fi
+    done
+
+    SETUP_DIR="${REPO_ROOT}/${BB_TOP_DIR_NAME}/${BB_SETUP_DIR}"
+    BUILD_CONF="${SETUP_DIR}/build/tmp/deploy/images/${BB_MACHINE}/${BB_TARGET}-${BB_MACHINE}.rootfs.qemuboot.conf"
+    ARTIFACTS_CONF="${ARTIFACTS_DIR}/${BB_MACHINE}/${BB_TARGET}-${BB_MACHINE}.rootfs.qemuboot.conf"
+}
+
+function check_machine() {
+    [[ "${BB_MACHINE}" == qemu* ]] ||
+        die "${BB_MACHINE} is a board, write its .wic image with bmaptool instead."
+    [ -f "${BB_CONFIG}" ] || die "${BB_CONFIG} not found."
+    qemu_machines | grep -qx -- "${BB_MACHINE}" ||
+        die "unknown machine '${BB_MACHINE}', one of: $(qemu_machines | tr '\n' ' ')"
+}
+
+# The Ubuntu package with the host's qemu-system-$1.
+function qemu_package() {
+    if [ "$1" = qemu-system-aarch64 ] || [ "$1" = qemu-system-arm ]; then
+        echo qemu-system-arm
+    elif [ "$1" = qemu-system-x86_64 ] || [ "$1" = qemu-system-i386 ]; then
+        echo qemu-system-x86
+    else
+        echo qemu-system
+    fi
+}
+
+# An x86 guest on an x86 host runs at near native speed with KVM, crawls without.
+function want_kvm() {
+    local system
+    system="$(conf_value qb_system_name)"
+    [ "${system}" = qemu-system-x86_64 ] || [ "${system}" = qemu-system-i386 ] || return 1
+    [ "$(uname -m)" = x86_64 ] || return 1
+    if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+        return 0
+    fi
+    if [ -e /dev/kvm ]; then
+        log "No access to /dev/kvm, the guest is emulated (slow): sudo usermod -aG kvm $(id -un), then log in again"
+    else
+        log "No /dev/kvm, the guest is emulated (slow)"
+    fi
+    return 1
 }
 
 function run_build() {
@@ -55,12 +115,17 @@ function run_build() {
 
 # The conf's path to the build's QEMU is dead outside deploy, use the host's.
 function run_artifacts() {
-    [ -e "${ARTIFACTS_CONF}" ] ||
-        die "${ARTIFACTS_CONF} not found, get it with: ./utils/scripts/install_artifacts.sh --qemu"
+    if [ ! -e "${ARTIFACTS_CONF}" ]; then
+        # install_artifacts.sh --qemu brings only the default machine
+        if [ "${BB_MACHINE}" = "${DEFAULT_MACHINE}" ]; then
+            die "${ARTIFACTS_CONF} not found, get it with: ./utils/scripts/install_artifacts.sh --qemu"
+        fi
+        die "${ARTIFACTS_CONF} not found, build it with: ./utils/scripts/prepare_env.sh -m ${BB_MACHINE}"
+    fi
     CONF="${ARTIFACTS_CONF}"
     QEMU="$(conf_value qb_system_name)"
     command -v "${QEMU}" >/dev/null ||
-        die "${QEMU} not found, install it with: sudo apt install qemu-system-arm"
+        die "${QEMU} not found, install it with: sudo apt install $(qemu_package "${QEMU}")"
     log "Image of the artifacts: ${ARTIFACTS_CONF}"
     export OECORE_NATIVE_SYSROOT=/
     RUNQEMU="$(dirname -- "${ARTIFACTS_CONF}")/runqemu"
@@ -111,8 +176,9 @@ function check_audio_host() {
         command -v pacat >/dev/null && command -v pactl >/dev/null ||
             die_audio "pacat or pactl not found, install them with: sudo apt install pulseaudio-utils"
         # WSLg's sound server blocks for good when Windows stops taking its sound
-        timeout 3 pactl --server="unix:${WSLG_PULSE}" info >/dev/null 2>&1 ||
-            die_audio "WSLg's sound server does not answer; restart WSL with 'wsl --shutdown' in Windows"
+        # Also brings back the microphone a restarted server often comes up without
+        "$(dirname -- "${BASH_SOURCE[0]}")/restart_wslg_audio.sh" --if-hung ||
+            die_audio "WSLg's sound server is broken and did not restart"
     fi
 
     systemctl --user show-environment >/dev/null 2>&1 ||
@@ -194,9 +260,9 @@ function stop_wslg_bridge() {
 function start_wslg_bridge() {
     trap stop_wslg_bridge EXIT
     start_wslg_pipe "${WSLG_SINK_UNIT}" "${WSLG_SINK_FIFO}" \
-        "pacat --server=unix:${WSLG_PULSE} --playback ${WSLG_PCM_ARGS} --client-name=SmartColumn-QEMU < '${WSLG_SINK_FIFO}'"
+        "pacat --server=unix:${WSLG_PULSE} --playback --device=RDPSink ${WSLG_PCM_ARGS} --client-name=SmartColumn-QEMU < '${WSLG_SINK_FIFO}'"
     start_wslg_pipe "${WSLG_SOURCE_UNIT}" "${WSLG_SOURCE_FIFO}" \
-        "parec --server=unix:${WSLG_PULSE} ${WSLG_PCM_ARGS} --client-name=SmartColumn-QEMU > '${WSLG_SOURCE_FIFO}'"
+        "parec --server=unix:${WSLG_PULSE} --device=RDPSource ${WSLG_PCM_ARGS} --client-name=SmartColumn-QEMU > '${WSLG_SOURCE_FIFO}'"
 
     sleep 2
     local unit
@@ -232,10 +298,18 @@ function start_audio() {
 }
 
 function main() {
-    local from=auto audio=1
+    local from=auto audio=1 kvm=1 help=0
+    BB_MACHINE="${BB_MACHINE:-${DEFAULT_MACHINE}}"
 
     while [ $# -gt 0 ]; do
-        if [ "$1" = --from ]; then
+        if [ "$1" = -m ] || [ "$1" = --machine ]; then
+            [ $# -ge 2 ] || die "$1 needs a machine name (try --help)"
+            BB_MACHINE="$2"
+            shift 2
+        elif [[ "$1" == --machine=* ]]; then
+            BB_MACHINE="${1#--machine=}"
+            shift
+        elif [ "$1" = --from ]; then
             [ $# -ge 2 ] || die "--from needs a value"
             from="$2"
             shift 2
@@ -245,16 +319,24 @@ function main() {
         elif [ "$1" = --no-audio ]; then
             audio=0
             shift
+        elif [ "$1" = --no-kvm ]; then
+            kvm=0
+            shift
         elif [ "$1" = -h ] || [ "$1" = --help ]; then
-            usage
-            exit 0
+            help=1
+            shift
         else
             break
         fi
     done
 
-    [[ "${BB_MACHINE}" == qemu* ]] ||
-        die "${BB_MACHINE} is a board, write its .wic image with bmaptool instead."
+    # The machine decides the build dir, so the config is read after it.
+    load_config
+    if [ "${help}" = 1 ]; then
+        usage
+        exit 0
+    fi
+    check_machine
 
     if [ "${from}" = build ]; then
         run_build
@@ -271,6 +353,10 @@ function main() {
     fi
 
     local opts=("${RUNQEMU_OPTS[@]}")
+    if [ "${kvm}" = 1 ] && want_kvm; then
+        log "KVM is on"
+        opts+=(kvm)
+    fi
     if [ "${audio}" = 1 ]; then
         start_audio
         opts+=(audio)
